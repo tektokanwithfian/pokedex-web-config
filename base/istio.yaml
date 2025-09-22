@@ -1,0 +1,34 @@
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: pokedex-web-vs
+  namespace: default
+spec:
+  hosts:
+  - "pokedex.com"
+  gateways:
+  - istio-system/pokedex-gateway 
+  http:
+  - route:
+    - destination:
+        host: pokedex-web-service
+        subset: blue
+      weight: 100
+---
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: pokedex-web-dr
+  namespace: default
+spec:
+  host: pokedex-web-service
+  trafficPolicy:
+    tls:
+      mode: ISTIO_MUTUAL
+  subsets:
+  - name: blue
+    labels:
+      version: blue
+  - name: green
+    labels:
+      version: green

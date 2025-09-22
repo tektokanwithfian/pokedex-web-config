@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pokedex-web-BUILD_COLOR
+  namespace: default
+  labels:
+    app: pokedex-web
+    version: BUILD_COLOR
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: pokedex-web
+      version: BUILD_COLOR
+  template:
+    metadata:
+      labels:
+        app: pokedex-web
+        version: BUILD_COLOR
+    spec:
+      containers:
+        - name: pokedex-web
+          image: GCR_IMAGE_PATH:IMAGE_TAG
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "100m"
+            limits:
+              memory: "128Mi"
+              cpu: "250m"

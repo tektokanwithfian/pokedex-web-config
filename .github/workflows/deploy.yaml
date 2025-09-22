@@ -1,0 +1,102 @@
+name: CD - Deploy Frontend to GKE
+
+on:
+  repository_dispatch:
+    types: [deploy-web]
+
+env:
+  GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  GKE_CLUSTER: ${{ vars.GKE_CLUSTER }}
+  GKE_LOCATION: ${{ vars.GKE_LOCATION }}
+  ARTIFACT_REGISTRY: ${{ vars.ARTIFACT_REGISTRY }}
+  SERVICE_NAME: 'pokedex-frontend'
+
+permissions:
+  contents: 'write'
+  id-token: 'write'
+
+jobs:
+  deploy-to-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    environment: production
+    
+    steps:
+      - name: '1. Checkout Config Repo Code'
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+
+      - name: '2. Extract New Image Tag from Dispatch Payload'
+        run: |
+
+          echo "IMAGE_TAG=${{ github.event.client_payload.image_tag }}" >> $GITHUB_ENV
+
+      - name: '3. Authenticate to Google Cloud'
+        uses: 'google-github-actions/auth@v2'
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.GSA_EMAIL }}
+
+      - name: '4. Get GKE Credentials'
+        uses: 'google-github-actions/get-gke-credentials@v1'
+        with:
+          cluster_name: ${{ vars.GKE_CLUSTER }}
+          location: ${{ vars.GKE_LOCATION }}
+
+      - name: '5. Determine Blue/Green Deployment Target'
+        id: bluegreen
+        run: |
+
+          CURRENT_SUBSET=$(kubectl get virtualservice ${{ env.SERVICE_NAME }}-vs -o jsonpath='{.spec.http[0].route[0].destination.subset}' || echo "green")
+          if [[ "$CURRENT_SUBSET" == "blue" ]]; then
+            echo "DEPLOY_COLOR=green" >> $GITHUB_ENV
+            echo "OLD_COLOR=blue" >> $GITHUB_ENV
+          else
+            echo "DEPLOY_COLOR=blue" >> $GITHUB_ENV
+            echo "OLD_COLOR=green" >> $GITHUB_ENV
+          fi
+
+      - name: '6. Prepare Kubernetes Manifests from Templates'
+        run: |
+          export IMAGE_TO_DEPLOY="${{ env.ARTIFACT_REGISTRY }}/${{ env.GCP_PROJECT_ID }}/${{ env.SERVICE_NAME }}:${{ env.IMAGE_TAG }}"
+          export DEPLOY_COLOR="${{ env.DEPLOY_COLOR }}"
+          mkdir -p .generated-manifests
+          
+          cat overlays/production/deployment.yaml | \
+            sed "s/BUILD_COLOR/${DEPLOY_COLOR}/g" | \
+            sed "s|GCR_IMAGE_PATH:IMAGE_TAG|${IMAGE_TO_DEPLOY}|g" \
+            > .generated-manifests/deployment.yaml
+
+          cat overlays/production/hpa.yaml | \
+            sed "s/BUILD_COLOR/${DEPLOY_COLOR}/g" \
+            > .generated-manifests/hpa.yaml
+
+      - name: '7. Apply Manifests to Cluster'
+        run: |
+          kubectl apply -k base/
+          kubectl apply -f .generated-manifests/
+
+      - name: '8. Wait for New Deployment to be Healthy'
+        run: kubectl rollout status deployment/${{ env.SERVICE_NAME }}-${{ env.DEPLOY_COLOR }} --timeout=3m
+
+      - name: '9. Switch Live Traffic to New Version'
+        run: | 
+        
+          kubectl patch virtualservice ${{ env.SERVICE_NAME }}-vs --type='json' -p='[{"op": "replace", "path": "/spec/http/0/route[0]/destination/subset", "value": "${{ env.DEPLOY_COLOR }}"}]'
+      
+      - name: '10. Commit Manifest Changes (for audit)'
+        run: |
+
+          git config user.name "GitHub Actions Bot"
+          git config user.email "bot@github.actions"
+          git commit -am "Deploy ${{ env.SERVICE_NAME }} version ${{ env.IMAGE_TAG }} to ${{ env.DEPLOY_COLOR }}"
+          git push
+
+      - name: '11. Clean Up Old Version'
+        if: success()
+        run: |
+        
+          sleep 60
+          kubectl delete deployment ${{ env.SERVICE_NAME }}-${{ env.OLD_COLOR }} --ignore-not-found=true
+          kubectl delete hpa ${{ env.SERVICE_NAME }}-${{ env.OLD_COLOR }}-hpa --ignore-not-found=true
